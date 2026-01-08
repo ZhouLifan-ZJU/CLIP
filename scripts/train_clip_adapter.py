@@ -4,16 +4,19 @@ import argparse
 import json
 import os
 import random
+import sys
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
 
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, Subset
-from torchvision import datasets
+from torchvision import datasets, transforms
 from tqdm import tqdm
 
 import clip
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from clip_adapter import AdapterConfig, VisualAdapter, infer_image_feature_dim
 
@@ -79,9 +82,62 @@ def accuracy_topk(logits: torch.Tensor, targets: torch.Tensor, k: int = 1) -> in
     return int(correct)
 
 
+def build_train_transform(preprocess, augment: bool) -> object:
+    if not augment:
+        return preprocess
+
+    n_px = 224
+    mean = (0.48145466, 0.4578275, 0.40821073)
+    std = (0.26862954, 0.26130258, 0.27577711)
+
+    try:
+        if hasattr(preprocess, "transforms") and preprocess.transforms:
+            first = preprocess.transforms[0]
+            n_px = int(getattr(first, "size", n_px))
+            last = preprocess.transforms[-1]
+            mean = tuple(getattr(last, "mean", mean))
+            std = tuple(getattr(last, "std", std))
+    except Exception:
+        pass
+
+    try:
+        from torchvision.transforms import InterpolationMode
+
+        bicubic = InterpolationMode.BICUBIC
+    except Exception:
+        bicubic = transforms.InterpolationMode.BICUBIC  # type: ignore[attr-defined]
+
+    return transforms.Compose(
+        [
+            transforms.RandomResizedCrop(n_px, scale=(0.7, 1.0), interpolation=bicubic),
+            transforms.RandomHorizontalFlip(p=0.5),
+            transforms.Lambda(convert_to_rgb),
+            transforms.ToTensor(),
+            transforms.Normalize(mean, std),
+        ]
+    )
+
+
+def convert_to_rgb(image):
+    return image.convert("RGB")
+
+
+def build_lr_scheduler(optimizer: torch.optim.Optimizer, total_steps: int, warmup_steps: int):
+    def lr_lambda(step: int) -> float:
+        if total_steps <= 0:
+            return 1.0
+        if warmup_steps > 0 and step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return 0.5 * (1.0 + torch.cos(torch.tensor(progress * 3.1415926535))).item()
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train CLIP-Adapter (visual adapter only) with few-shot ImageFolder.")
     p.add_argument("--data-root", required=True, help="ImageFolder root (WNID folders).")
+    p.add_argument("--eval-data-root", default=None, help="Optional ImageFolder root for evaluation (defaults to split from --data-root).")
     p.add_argument("--class-map", required=True, help="Path to wnid_to_label.json.")
     p.add_argument("--model", default="RN50", help="CLIP backbone (default: RN50).")
     p.add_argument("--device", default=None, help="cpu or cuda:0; default auto.")
@@ -93,10 +149,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--weight-decay", type=float, default=1e-4)
+    p.add_argument("--label-smoothing", type=float, default=0.0)
+    p.add_argument("--warmup-ratio", type=float, default=0.05)
+    p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--augment", action="store_true", help="Enable light augmentation on training images.")
 
     p.add_argument("--adapter-dim", type=int, default=None, help="Bottleneck dim (default: D//4).")
     p.add_argument("--alpha", type=float, default=0.2)
     p.add_argument("--learnable-alpha", action="store_true")
+    p.add_argument("--adapter-type", choices=["mlp", "gated"], default="mlp")
+    p.add_argument("--dropout", type=float, default=0.0)
+    p.add_argument("--act", choices=["relu", "gelu"], default="relu")
+    p.add_argument("--layernorm", action="store_true")
+    p.add_argument("--no-zero-init", action="store_true", help="Disable zero-init of adapter output projection.")
     p.add_argument("--template", default="a photo of a {}.", help="Prompt template.")
 
     p.add_argument("--save", required=True, help="Output checkpoint path (.pt).")
@@ -113,14 +178,21 @@ def main() -> None:
     for p in clip_model.parameters():
         p.requires_grad = False
 
-    dataset = datasets.ImageFolder(args.data_root, transform=preprocess)
+    train_transform = build_train_transform(preprocess, augment=args.augment)
+    dataset = datasets.ImageFolder(args.data_root, transform=train_transform)
     class_map = load_class_map(args.class_map)
     class_names = [class_map.get(cls, cls) for cls in dataset.classes]
     text_features = build_text_features(class_names, clip_model, device, args.template)
 
-    train_set, eval_set = make_fewshot_split(dataset, shots_per_class=args.shots, seed=args.seed)
+    train_set, split_eval_set = make_fewshot_split(dataset, shots_per_class=args.shots, seed=args.seed)
     if len(train_set) == 0:
         raise RuntimeError("Empty training set; check --data-root and --shots.")
+
+    if args.eval_data_root:
+        eval_dataset = datasets.ImageFolder(args.eval_data_root, transform=preprocess)
+        eval_set = eval_dataset
+    else:
+        eval_set = split_eval_set
 
     train_loader = DataLoader(
         train_set,
@@ -145,11 +217,20 @@ def main() -> None:
             bottleneck_dim=bottleneck,
             alpha=args.alpha,
             learnable_alpha=args.learnable_alpha,
+            adapter_type=args.adapter_type,
+            dropout=args.dropout,
+            act=args.act,
+            layernorm=args.layernorm,
+            zero_init=not args.no_zero_init,
         )
     ).to(device)
 
     optimizer = torch.optim.AdamW(adapter.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    loss_fn = nn.CrossEntropyLoss()
+    loss_fn = nn.CrossEntropyLoss(label_smoothing=float(args.label_smoothing))
+
+    total_steps = args.epochs * max(1, len(train_loader))
+    warmup_steps = int(float(args.warmup_ratio) * float(total_steps))
+    scheduler = build_lr_scheduler(optimizer, total_steps=total_steps, warmup_steps=warmup_steps)
 
     def run_eval() -> Tuple[float, float]:
         adapter.eval()
@@ -175,6 +256,7 @@ def main() -> None:
 
     best_acc1 = -1.0
     os.makedirs(os.path.dirname(args.save) or ".", exist_ok=True)
+    global_step = 0
 
     for epoch in range(1, args.epochs + 1):
         adapter.train()
@@ -198,7 +280,11 @@ def main() -> None:
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
+            if args.grad_clip and args.grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(adapter.parameters(), float(args.grad_clip))
             optimizer.step()
+            scheduler.step()
+            global_step += 1
 
             running_loss += float(loss.item()) * targets.size(0)
             correct1 += accuracy_topk(logits, targets, k=1)
@@ -226,6 +312,11 @@ def main() -> None:
                         "bottleneck_dim": bottleneck,
                         "alpha": float(adapter.alpha),
                         "learnable_alpha": args.learnable_alpha,
+                        "adapter_type": args.adapter_type,
+                        "dropout": float(args.dropout),
+                        "act": args.act,
+                        "layernorm": bool(args.layernorm),
+                        "zero_init": bool(not args.no_zero_init),
                     },
                     "adapter_state_dict": adapter.state_dict(),
                     "best_eval_acc1": best_acc1,

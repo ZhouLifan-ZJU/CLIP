@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -11,6 +12,8 @@ from torchvision import datasets
 from tqdm import tqdm
 
 import clip
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from clip_adapter import AdapterConfig, VisualAdapter, infer_image_feature_dim
 
@@ -114,9 +117,15 @@ def main() -> None:
 
     ckpt = torch.load(args.adapter_ckpt, map_location="cpu")
     feature_dim = infer_image_feature_dim(clip_model)
-    bottleneck = int(ckpt.get("adapter_config", {}).get("bottleneck_dim", max(1, feature_dim // 4)))
-    alpha = float(ckpt.get("adapter_config", {}).get("alpha", 0.2))
-    learnable_alpha = bool(ckpt.get("adapter_config", {}).get("learnable_alpha", False))
+    cfg = ckpt.get("adapter_config", {}) if isinstance(ckpt, dict) else {}
+    bottleneck = int(cfg.get("bottleneck_dim", max(1, feature_dim // 4)))
+    alpha = float(cfg.get("alpha", 0.2))
+    learnable_alpha = bool(cfg.get("learnable_alpha", False))
+    adapter_type = str(cfg.get("adapter_type", "mlp"))
+    dropout = float(cfg.get("dropout", 0.0))
+    act = str(cfg.get("act", "relu"))
+    layernorm = bool(cfg.get("layernorm", False))
+    zero_init = bool(cfg.get("zero_init", True))
     if args.alpha is not None:
         alpha = float(args.alpha)
         learnable_alpha = False
@@ -127,6 +136,11 @@ def main() -> None:
             bottleneck_dim=bottleneck,
             alpha=alpha,
             learnable_alpha=learnable_alpha,
+            adapter_type="gated" if adapter_type == "gated" else "mlp",
+            dropout=dropout,
+            act="gelu" if act == "gelu" else "relu",
+            layernorm=layernorm,
+            zero_init=zero_init,
         )
     ).to(device)
     adapter.load_state_dict(ckpt["adapter_state_dict"], strict=True)
